@@ -8,9 +8,9 @@ import numpy as np
 import pandas as pd
 from sklearn.ensemble import RandomForestRegressor
 
-from src.data import forward_fill_missing, iqr_replace_outliers, validate_dataset
+from src.data import attach_electrical_telemetry, forward_fill_missing, iqr_replace_outliers, validate_dataset
 from src.features import DEFAULT_FEATURES, build_features, temporal_split
-from src.forecasting import forecast_future
+from src.forecasting import estimate_forecast_electrical_params, forecast_future
 from src.modeling import build_random_forest, regression_metrics
 from src.reporting import build_forecast_report
 
@@ -92,6 +92,37 @@ class PipelineTests(unittest.TestCase):
         pdf = build_forecast_report(metrics, {"rows": 8760, "start": "2021-01-01"})
         self.assertTrue(pdf.startswith(b"%PDF"))
         self.assertGreater(len(pdf), 1000)
+
+    def test_attach_electrical_telemetry_for_display_only(self) -> None:
+        data = sample_data(hours=48)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            raw_csv = Path(tmpdir) / "raw.csv"
+            pd.DataFrame({
+                "VOLTAGE": [11.5] * 48,
+                "CURRENT": [100.0] * 48,
+                "PF": [0.95] * 48,
+            }).to_csv(raw_csv, index=False)
+            enriched = attach_electrical_telemetry(data, raw_csv)
+            self.assertEqual(len(enriched), 48)
+            self.assertAlmostEqual(enriched["voltage_kv"].iloc[0], 11.5)
+            self.assertAlmostEqual(enriched["current_a"].iloc[0], 100.0)
+            self.assertAlmostEqual(enriched["power_factor"].iloc[0], 0.95)
+            missing_source = attach_electrical_telemetry(data, Path(tmpdir) / "missing.csv")
+            self.assertEqual(list(missing_source.columns), list(data.columns))
+        for col in ("voltage_kv", "current_a", "power_factor"):
+            self.assertNotIn(col, DEFAULT_FEATURES)
+
+    def test_estimate_forecast_electrical_params(self) -> None:
+        data = sample_data(hours=24 * 10)
+        data["voltage_kv"] = 11.5
+        data["power_factor"] = 0.95
+        featured = build_features(data)
+        model = RandomForestRegressor(n_estimators=10, random_state=1).fit(featured[DEFAULT_FEATURES], featured["load_kw"])
+        forecast = forecast_future(data, model, 24)
+        enriched = estimate_forecast_electrical_params(forecast, data)
+        self.assertTrue({"voltage_kv", "current_a", "power_factor"}.issubset(enriched.columns))
+        expected_i = enriched["forecast_load_kw"] / (np.sqrt(3.0) * enriched["voltage_kv"] * enriched["power_factor"])
+        np.testing.assert_allclose(enriched["current_a"], np.round(expected_i, 1), atol=0.1)
 
 
 if __name__ == "__main__":

@@ -14,9 +14,9 @@ import matplotlib.pyplot as plt
 import pandas as pd
 
 from src.config import ensure_output_directories, load_config
-from src.data import dataset_summary, load_dataset, prepare_godishala_dataset
+from src.data import attach_electrical_telemetry, dataset_summary, load_dataset, prepare_godishala_dataset
 from src.features import build_features
-from src.forecasting import forecast_future
+from src.forecasting import estimate_forecast_electrical_params, forecast_future
 from src.modeling import load_model_artifacts, train_and_evaluate
 from src.reporting import build_forecast_report
 
@@ -37,7 +37,8 @@ def create_figures(config: dict, data: pd.DataFrame) -> None:
     fig.savefig(output / "actual_vs_predicted.png", dpi=180); plt.close(fig)
 
     fig, ax = plt.subplots(figsize=(8, 4.8))
-    ax.bar(metrics["model"], metrics["mae_kw"], color=["#0B6E75", "#4C78A8", "#F58518"])
+    bar_colors = ["#0B6E75", "#4C78A8", "#F58518", "#54A24B"][: len(metrics)]
+    ax.bar(metrics["model"], metrics["mae_kw"], color=bar_colors)
     ax.set(title="Model MAE Comparison", ylabel="MAE (kW)")
     ax.tick_params(axis="x", rotation=12); fig.tight_layout()
     fig.savefig(output / "model_comparison.png", dpi=180); plt.close(fig)
@@ -53,6 +54,39 @@ def create_figures(config: dict, data: pd.DataFrame) -> None:
     ax.plot(monthly.index, monthly.values, marker="o", color="#123B5D")
     ax.set(title="Monthly Average Substation Load - 2021", ylabel="Average load (kW)", xlabel="Month")
     fig.autofmt_xdate(); fig.tight_layout(); fig.savefig(output / "monthly_load.png", dpi=180); plt.close(fig)
+
+    eda = data.copy()
+    eda["hour"] = eda["timestamp"].dt.hour
+    seasonal = eda.groupby(["season_code", "hour"], as_index=False)["load_kw"].mean()
+    fig, ax = plt.subplots(figsize=(10, 4.8))
+    for code, label, color in [(1, "Winter", "#123B5D"), (2, "Summer", "#F58518"), (0, "Rainy", "#0B6E75")]:
+        subset = seasonal[seasonal["season_code"] == code].sort_values("hour")
+        if not subset.empty:
+            ax.plot(subset["hour"], subset["load_kw"], marker="o", markersize=4, label=label, color=color, linewidth=1.8)
+    ax.set(title="Average Hourly Load Profile for Different Seasons", xlabel="Hour of day", ylabel="Average load (kW)")
+    ax.set_xticks(range(0, 24, 2))
+    ax.legend(); fig.tight_layout(); fig.savefig(output / "seasonal_load_profile.png", dpi=180); plt.close(fig)
+
+    last_seven = predictions[
+        (predictions["timestamp"] >= "2021-12-25") & (predictions["timestamp"] <= "2021-12-31 23:00:00")
+    ]
+    if not last_seven.empty:
+        fig, ax = plt.subplots(figsize=(12, 4.8))
+        ax.plot(last_seven["timestamp"], last_seven["actual_kw"], label="Actual load", color="#123B5D", linewidth=1.6)
+        ax.plot(
+            last_seven["timestamp"],
+            last_seven["random_forest_kw"],
+            label="Random Forest prediction",
+            color="#E67E22",
+            linewidth=1.5,
+        )
+        ax.set(
+            title="Actual Load and Random Forest Prediction (25-31 Dec 2021)",
+            ylabel="Load (kW)",
+            xlabel="Date",
+        )
+        ax.legend(); fig.autofmt_xdate(); fig.tight_layout()
+        fig.savefig(output / "actual_vs_predicted_last_7_days.png", dpi=180); plt.close(fig)
 
 
 def main() -> None:
@@ -75,7 +109,8 @@ def main() -> None:
         config["training"].get("include_arima", False),
     )
     model, _ = load_model_artifacts(config["paths"]["model_dir"])
-    forecast = forecast_future(data, model, 24)
+    telemetry_data = attach_electrical_telemetry(data, config["paths"]["raw_data"])
+    forecast = estimate_forecast_electrical_params(forecast_future(data, model, 24), telemetry_data)
     forecast_path = config["paths"]["forecast_dir"] / "next_24_hours.csv"
     forecast.to_csv(forecast_path, index=False)
     create_figures(config, data)

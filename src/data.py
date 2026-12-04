@@ -142,3 +142,46 @@ def iqr_replace_outliers(
 def iqr_clip(frame: pd.DataFrame, column: str = "load_kw", factor: float = 3.0) -> pd.DataFrame:
     """Backward-compatible alias for the synopsis-aligned IQR replacement step."""
     return iqr_replace_outliers(frame, column=column, factor=factor)
+
+
+def load_electrical_telemetry(raw_path: str | Path) -> pd.DataFrame:
+    """Load Voltage (kV), Current (A), and Power Factor from the raw dataset for display only.
+
+    These columns are intentionally excluded from model features to avoid target leakage.
+    """
+    source = Path(raw_path)
+    csv_sibling = source.with_suffix(".csv")
+    if csv_sibling.exists():
+        raw = pd.read_csv(csv_sibling)
+    elif source.exists():
+        raw = pd.read_excel(source)
+    else:
+        return pd.DataFrame(columns=["timestamp", "voltage_kv", "current_a", "power_factor"])
+
+    required = {"VOLTAGE", "CURRENT", "PF"}
+    if not required.issubset(raw.columns):
+        return pd.DataFrame(columns=["timestamp", "voltage_kv", "current_a", "power_factor"])
+
+    timestamp = pd.date_range("2021-01-01 00:00:00", periods=len(raw), freq="h")
+    telemetry = pd.DataFrame(
+        {
+            "timestamp": timestamp,
+            "voltage_kv": pd.to_numeric(raw["VOLTAGE"], errors="coerce").round(3),
+            "current_a": pd.to_numeric(raw["CURRENT"], errors="coerce").round(3),
+            "power_factor": pd.to_numeric(raw["PF"], errors="coerce").round(3),
+        }
+    )
+    telemetry[["voltage_kv", "current_a", "power_factor"]] = forward_fill_missing(
+        telemetry[["voltage_kv", "current_a", "power_factor"]]
+    )
+    return telemetry
+
+
+def attach_electrical_telemetry(frame: pd.DataFrame, raw_path: str | Path) -> pd.DataFrame:
+    """Merge historical Voltage, Current, and Power Factor onto a timestamped DataFrame for hover/inspection."""
+    result = frame.copy()
+    telemetry = load_electrical_telemetry(raw_path)
+    if telemetry.empty or "timestamp" not in result.columns:
+        return result
+    result["timestamp"] = pd.to_datetime(result["timestamp"])
+    return result.merge(telemetry, on="timestamp", how="left")

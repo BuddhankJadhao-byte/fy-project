@@ -86,3 +86,63 @@ def forecast_future(
             }
         )
     return pd.DataFrame(rows)
+
+
+def estimate_forecast_electrical_params(
+    forecast: pd.DataFrame,
+    telemetry_history: pd.DataFrame,
+) -> pd.DataFrame:
+    """Estimate Voltage (kV), Power Factor, and derived Current (A) for predicted loads.
+
+    Uses the historical seasonal-hourly profile for Voltage and Power Factor, then
+    derives three-phase line current from P = sqrt(3) * V_kV * I_A * PF.
+    """
+    result = forecast.copy()
+    required = {"timestamp", "voltage_kv", "power_factor"}
+    if result.empty or not required.issubset(telemetry_history.columns):
+        return result
+
+    hist = telemetry_history.dropna(subset=["voltage_kv", "power_factor"]).copy()
+    if hist.empty:
+        return result
+
+    hist_ts = pd.to_datetime(hist["timestamp"])
+    hist["hour"] = hist_ts.dt.hour
+    if "season_code" not in hist.columns:
+        hist["season_code"] = np.where(
+            hist_ts.dt.month.isin([11, 12, 1, 2]),
+            1,
+            np.where(hist_ts.dt.month.isin([3, 4, 5, 6]), 2, 0),
+        )
+
+    seasonal_hour = hist.groupby(["season_code", "hour"])[["voltage_kv", "power_factor"]].mean()
+    hourly = hist.groupby("hour")[["voltage_kv", "power_factor"]].mean()
+    global_v = float(hist["voltage_kv"].mean())
+    global_pf = float(hist["power_factor"].mean())
+
+    f_ts = pd.to_datetime(result["timestamp"])
+    voltages: list[float] = []
+    power_factors: list[float] = []
+    for ts in f_ts:
+        season = 1 if ts.month in (11, 12, 1, 2) else 2 if ts.month in (3, 4, 5, 6) else 0
+        hour = int(ts.hour)
+        if (season, hour) in seasonal_hour.index:
+            v = float(seasonal_hour.loc[(season, hour), "voltage_kv"])
+            pf = float(seasonal_hour.loc[(season, hour), "power_factor"])
+        elif hour in hourly.index:
+            v = float(hourly.loc[hour, "voltage_kv"])
+            pf = float(hourly.loc[hour, "power_factor"])
+        else:
+            v, pf = global_v, global_pf
+        voltages.append(round(v, 2))
+        power_factors.append(round(float(np.clip(pf, 0.05, 1.0)), 3))
+
+    v_arr = np.asarray(voltages, dtype=float)
+    pf_arr = np.asarray(power_factors, dtype=float)
+    load_arr = result["forecast_load_kw"].astype(float).to_numpy()
+    current_arr = load_arr / (np.sqrt(3.0) * v_arr * pf_arr)
+
+    result["voltage_kv"] = v_arr
+    result["current_a"] = np.round(current_arr, 1)
+    result["power_factor"] = pf_arr
+    return result

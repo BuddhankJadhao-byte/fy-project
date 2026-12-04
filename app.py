@@ -8,8 +8,8 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from src.config import load_config
-from src.data import dataset_summary, load_dataset
-from src.forecasting import forecast_future
+from src.data import attach_electrical_telemetry, dataset_summary, load_dataset
+from src.forecasting import estimate_forecast_electrical_params, forecast_future
 from src.modeling import load_model_artifacts
 from src.reporting import build_forecast_report
 
@@ -48,17 +48,69 @@ def get_model(model_dir: Path):
     return load_model_artifacts(model_dir)
 
 
+def _has_telemetry(frame: pd.DataFrame) -> bool:
+    cols = {"voltage_kv", "current_a", "power_factor"}
+    return cols.issubset(frame.columns) and not frame[list(cols)].isna().all().all()
+
+
+def _telemetry_customdata(frame: pd.DataFrame):
+    return frame[["voltage_kv", "current_a", "power_factor"]].to_numpy()
+
+
+def _build_actual_vs_predicted_figure(frame: pd.DataFrame, title: str) -> go.Figure:
+    fig = go.Figure()
+    has_tel = _has_telemetry(frame)
+    actual_kwargs: dict[str, object] = {}
+    if has_tel:
+        actual_kwargs["customdata"] = _telemetry_customdata(frame)
+        actual_kwargs["hovertemplate"] = (
+            "%{y:,.2f} kW | Voltage: %{customdata[0]:.2f} kV | "
+            "Current: %{customdata[1]:.1f} A | PF: %{customdata[2]:.3f}<extra></extra>"
+        )
+    else:
+        actual_kwargs["hovertemplate"] = "%{y:,.2f} kW<extra></extra>"
+    fig.add_trace(
+        go.Scatter(
+            x=frame["timestamp"],
+            y=frame["actual_kw"],
+            name="Actual load",
+            line=dict(color="#123B5D", width=2),
+            **actual_kwargs,
+        )
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=frame["timestamp"],
+            y=frame["random_forest_kw"],
+            name="Random Forest prediction",
+            line=dict(color="#E67E22", width=1.8),
+            hovertemplate="%{y:,.2f} kW<extra></extra>",
+        )
+    )
+    fig.update_layout(
+        title=title,
+        xaxis_title="Timestamp",
+        yaxis_title="Load (kW)",
+        hovermode="x unified",
+        legend=dict(orientation="h"),
+    )
+    return fig
+
+
 config = load_config()
 data_path = config["paths"]["processed_data"]
+raw_path = config["paths"]["raw_data"]
 model_path = config["paths"]["model_dir"] / "random_forest.joblib"
 if not data_path.exists() or not model_path.exists():
     st.error("Project artifacts are missing. Run `python scripts/run_pipeline.py` first.")
     st.stop()
 
 data = get_data(data_path)
+telemetry_data = attach_electrical_telemetry(data, raw_path)
 model, metadata = get_model(config["paths"]["model_dir"])
 metrics = pd.read_csv(config["paths"]["output_dir"] / "model_metrics.csv")
 predictions = pd.read_csv(config["paths"]["output_dir"] / "test_predictions.csv", parse_dates=["timestamp"])
+predictions_with_telemetry = attach_electrical_telemetry(predictions, raw_path)
 importance = pd.read_csv(config["paths"]["output_dir"] / "feature_importance.csv")
 summary = dataset_summary(data)
 
@@ -86,11 +138,97 @@ with tab_overview:
     cols[3].metric("RF MAE", f"{rf_metric['mae_kw']:.1f} kW")
     cols[4].metric("RF R²", f"{rf_metric['r2']:.3f}")
 
-    monthly = data.set_index("timestamp").resample("ME").agg(load_kw=("load_kw", "mean")).reset_index()
-    fig = px.line(monthly, x="timestamp", y="load_kw", markers=True, title="Monthly Average Electrical Load")
-    fig.update_traces(line_color="#0B6E75", line_width=3)
-    fig.update_layout(yaxis_title="Average load (kW)", xaxis_title="Month")
+    monthly_cols = {"load_kw": ("load_kw", "mean")}
+    if _has_telemetry(telemetry_data):
+        monthly_cols.update(
+            {
+                "voltage_kv": ("voltage_kv", "mean"),
+                "current_a": ("current_a", "mean"),
+                "power_factor": ("power_factor", "mean"),
+            }
+        )
+    monthly = telemetry_data.set_index("timestamp").resample("ME").agg(**monthly_cols).reset_index()
+    fig = go.Figure()
+    monthly_kwargs: dict[str, object] = {}
+    if _has_telemetry(monthly):
+        monthly_kwargs["customdata"] = _telemetry_customdata(monthly)
+        monthly_kwargs["hovertemplate"] = (
+            "<b>%{x|%b %Y}</b><br>Avg Load: %{y:,.1f} kW<br>"
+            "Avg Voltage: %{customdata[0]:.2f} kV<br>"
+            "Avg Current: %{customdata[1]:.1f} A<br>"
+            "Avg Power Factor: %{customdata[2]:.3f}<extra></extra>"
+        )
+    else:
+        monthly_kwargs["hovertemplate"] = "<b>%{x|%b %Y}</b><br>Avg Load: %{y:,.1f} kW<extra></extra>"
+    fig.add_trace(
+        go.Scatter(
+            x=monthly["timestamp"],
+            y=monthly["load_kw"],
+            mode="lines+markers",
+            name="Monthly Avg Load",
+            line=dict(color="#0B6E75", width=3),
+            **monthly_kwargs,
+        )
+    )
+    fig.update_layout(title="Monthly Average Electrical Load", yaxis_title="Average load (kW)", xaxis_title="Month")
     st.plotly_chart(fig, width="stretch")
+
+    st.subheader("Exploratory Data Analysis — Seasonal Hourly Load Profile")
+    st.caption(
+        "Hourly, daily, weekly, and seasonal demand behaviour studied before building the model. "
+        "Hover over any hour to inspect average Load (kW), Voltage (kV), Current (A), and Power Factor."
+    )
+    eda_frame = telemetry_data.copy()
+    eda_frame["hour"] = eda_frame["timestamp"].dt.hour
+    seasonal_agg: dict[str, tuple[str, str]] = {"load_kw": ("load_kw", "mean")}
+    if _has_telemetry(eda_frame):
+        seasonal_agg.update(
+            {
+                "voltage_kv": ("voltage_kv", "mean"),
+                "current_a": ("current_a", "mean"),
+                "power_factor": ("power_factor", "mean"),
+            }
+        )
+    seasonal_hourly = eda_frame.groupby(["season_code", "hour"], as_index=False).agg(**seasonal_agg)
+    season_meta = [
+        (1, "Winter (Nov–Feb)", "#123B5D"),
+        (2, "Summer (Mar–Jun)", "#F58518"),
+        (0, "Rainy (Jul–Oct)", "#0B6E75"),
+    ]
+    seasonal_fig = go.Figure()
+    for code, label, color in season_meta:
+        subset = seasonal_hourly[seasonal_hourly["season_code"] == code].sort_values("hour")
+        if subset.empty:
+            continue
+        trace_kwargs: dict[str, object] = {}
+        if _has_telemetry(subset):
+            trace_kwargs["customdata"] = _telemetry_customdata(subset)
+            trace_kwargs["hovertemplate"] = (
+                "Avg Load: %{y:,.1f} kW | Voltage: %{customdata[0]:.2f} kV | "
+                "Current: %{customdata[1]:.1f} A | PF: %{customdata[2]:.3f}<extra></extra>"
+            )
+        else:
+            trace_kwargs["hovertemplate"] = "Avg Load: %{y:,.1f} kW<extra></extra>"
+        seasonal_fig.add_trace(
+            go.Scatter(
+                x=subset["hour"],
+                y=subset["load_kw"],
+                mode="lines+markers",
+                name=label,
+                line=dict(color=color, width=2.5),
+                marker=dict(size=6),
+                **trace_kwargs,
+            )
+        )
+    seasonal_fig.update_layout(
+        title="Average Hourly Load Profile for Different Seasons",
+        xaxis_title="Hour of day",
+        yaxis_title="Average load (kW)",
+        xaxis=dict(tickmode="linear", tick0=0, dtick=2, range=[-0.5, 23.5]),
+        hovermode="x unified",
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+    )
+    st.plotly_chart(seasonal_fig, width="stretch")
 
     st.subheader("System workflow")
     st.markdown("**Hourly data → forward-fill and IQR cleaning → time/lag features → chronological split → MinMax normalization → tuned Random Forest and baselines → dashboard, CSV and PDF reports**")
@@ -109,12 +247,15 @@ with tab_data:
     )
     if isinstance(date_range, tuple) and len(date_range) == 2:
         start, end = pd.Timestamp(date_range[0]), pd.Timestamp(date_range[1]) + pd.Timedelta(days=1)
-        view = data[(data["timestamp"] >= start) & (data["timestamp"] < end)]
+        view = telemetry_data[(telemetry_data["timestamp"] >= start) & (telemetry_data["timestamp"] < end)]
     else:
-        view = data.head(24 * display_days)
+        view = telemetry_data.head(24 * display_days)
 
     st.subheader("Raw hourly records")
-    st.caption(f"Showing {len(view):,} hourly rows. Scroll vertically, sort columns, or use the table toolbar to search and expand.")
+    st.caption(
+        f"Showing {len(view):,} hourly rows. Voltage, Current, and Power Factor are displayed for electrical inspection "
+        "and are excluded from model training to prevent target leakage."
+    )
     raw_metrics = st.columns(4)
     raw_metrics[0].metric("Rows shown", f"{len(view):,}")
     raw_metrics[1].metric("Average load", f"{view['load_kw'].mean():,.1f} kW")
@@ -131,6 +272,9 @@ with tab_data:
         column_config={
             "timestamp": st.column_config.DatetimeColumn("Date and time", format="DD MMM YYYY, HH:mm", pinned=True),
             "load_kw": st.column_config.NumberColumn("Load (kW)", format="%.2f", pinned=True),
+            "voltage_kv": st.column_config.NumberColumn("Voltage (kV)", format="%.2f"),
+            "current_a": st.column_config.NumberColumn("Current (A)", format="%.1f"),
+            "power_factor": st.column_config.NumberColumn("Power Factor", format="%.3f"),
             "temperature_c": st.column_config.NumberColumn("Temperature (°C)", format="%.1f"),
             "humidity_pct": st.column_config.NumberColumn("Humidity (%)", format="%.1f"),
             "is_weekend": st.column_config.NumberColumn("Weekend (0/1)", format="%d"),
@@ -157,11 +301,33 @@ with tab_data:
 
     st.subheader("Load and temperature chart")
     chart = go.Figure()
-    chart.add_trace(go.Scatter(x=view["timestamp"], y=view["load_kw"], name="Load (kW)", line=dict(color="#123B5D")))
-    chart.add_trace(go.Scatter(x=view["timestamp"], y=view["temperature_c"], name="Temperature (°C)", yaxis="y2", line=dict(color="#F58518")))
+    load_kwargs: dict[str, object] = {}
+    if _has_telemetry(view):
+        load_kwargs["customdata"] = _telemetry_customdata(view)
+        load_kwargs["hovertemplate"] = (
+            "%{y:,.2f} kW | Voltage: %{customdata[0]:.2f} kV | "
+            "Current: %{customdata[1]:.1f} A | PF: %{customdata[2]:.3f}<extra></extra>"
+        )
+    else:
+        load_kwargs["hovertemplate"] = "%{y:,.2f} kW<extra></extra>"
+    chart.add_trace(
+        go.Scatter(x=view["timestamp"], y=view["load_kw"], name="Load (kW)", line=dict(color="#123B5D"), **load_kwargs)
+    )
+    chart.add_trace(
+        go.Scatter(
+            x=view["timestamp"],
+            y=view["temperature_c"],
+            name="Temperature (°C)",
+            yaxis="y2",
+            line=dict(color="#F58518"),
+            hovertemplate="%{y:.1f} °C<extra></extra>",
+        )
+    )
     chart.update_layout(
         title="Hourly Load and Temperature", xaxis_title="Timestamp", yaxis=dict(title="Load (kW)"),
-        yaxis2=dict(title="Temperature (°C)", overlaying="y", side="right"), legend=dict(orientation="h"),
+        yaxis2=dict(title="Temperature (°C)", overlaying="y", side="right"),
+        hovermode="x unified",
+        legend=dict(orientation="h"),
     )
     st.plotly_chart(chart, width="stretch")
 
@@ -174,16 +340,30 @@ with tab_results:
 
     left, right = st.columns([1.45, 1])
     with left:
-        recent = predictions.tail(display_days * 24)
-        fig = go.Figure()
-        fig.add_trace(go.Scatter(x=recent["timestamp"], y=recent["actual_kw"], name="Actual", line=dict(color="#123B5D", width=2)))
-        fig.add_trace(go.Scatter(x=recent["timestamp"], y=recent["random_forest_kw"], name="Random Forest", line=dict(color="#0B6E75", width=1.7)))
-        fig.update_layout(title=f"Actual vs Predicted - Last {display_days} Test Days", yaxis_title="Load (kW)", legend=dict(orientation="h"))
+        recent = predictions_with_telemetry.tail(display_days * 24)
+        fig = _build_actual_vs_predicted_figure(recent, f"Actual vs Predicted - Last {display_days} Test Days")
         st.plotly_chart(fig, width="stretch")
     with right:
         imp_fig = px.bar(importance.head(12).sort_values("importance"), x="importance", y="feature", orientation="h", title="Feature Importance")
         imp_fig.update_traces(marker_color="#0B6E75")
         st.plotly_chart(imp_fig, width="stretch")
+
+    st.subheader("Prediction against the Actual Load (25–31 December 2021)")
+    st.caption(
+        "Compares Random Forest predictions with actual load across the final seven days of 2021 in the holdout test period. "
+        "The predicted curve closely follows the daily rise, daytime plateau, and night-time low, with minor misses mainly at sharp transitions (such as the 5–6 PM drop). "
+        "Hover over the curve to inspect Voltage (kV), Current (A), and Power Factor."
+    )
+    last_seven_days = predictions_with_telemetry[
+        (predictions_with_telemetry["timestamp"] >= "2021-12-25")
+        & (predictions_with_telemetry["timestamp"] <= "2021-12-31 23:00:00")
+    ]
+    if not last_seven_days.empty:
+        fig_7d = _build_actual_vs_predicted_figure(
+            last_seven_days, "Actual Load and Random Forest Prediction — Last 7 Days of 2021 (25–31 Dec)"
+        )
+        st.plotly_chart(fig_7d, width="stretch")
+
     st.download_button("Download test predictions", predictions.to_csv(index=False).encode(), "test_predictions.csv", "text/csv")
 
 with tab_forecast:
@@ -249,26 +429,74 @@ with tab_forecast:
         try:
             with st.spinner(f"Generating {forecast_days:,}-day forecast..."):
                 forecast = forecast_future(data, model, horizon, start_timestamp=start_timestamp)
+                forecast = estimate_forecast_electrical_params(forecast, telemetry_data)
             st.session_state["forecast"] = forecast
         except Exception as exc:
             st.error(f"Forecast could not be generated: {exc}")
 
     if "forecast" in st.session_state:
         forecast = st.session_state["forecast"]
+        if not _has_telemetry(forecast):
+            forecast = estimate_forecast_electrical_params(forecast, telemetry_data)
+            st.session_state["forecast"] = forecast
         c1, c2, c3 = st.columns(3)
         c1.metric("Average forecast", f"{forecast['forecast_load_kw'].mean():,.1f} kW")
         c2.metric("Peak forecast", f"{forecast['forecast_load_kw'].max():,.1f} kW")
         c3.metric("Minimum forecast", f"{forecast['forecast_load_kw'].min():,.1f} kW")
-        st.caption(f"Forecast period: {forecast['timestamp'].min():%d %b %Y %H:%M} to {forecast['timestamp'].max():%d %b %Y %H:%M}")
-        fig = px.line(forecast, x="timestamp", y="forecast_load_kw", markers=True, title="Future Load Forecast")
-        fig.update_traces(line_color="#0B6E75", line_width=3)
-        fig.update_layout(yaxis_title="Forecast load (kW)")
+        st.caption(
+            f"Forecast period: {forecast['timestamp'].min():%d %b %Y %H:%M} to {forecast['timestamp'].max():%d %b %Y %H:%M}. "
+            "Voltage (kV) and Power Factor use the historical seasonal-hourly profile, and Current (A) is derived from three-phase active power (P = √3 × V × I × PF)."
+        )
+        fig = go.Figure()
+        if _has_telemetry(forecast):
+            custom = forecast[["voltage_kv", "current_a", "power_factor", "temperature_c", "humidity_pct"]].to_numpy()
+            hovertemplate = (
+                "Forecast Load: %{y:,.1f} kW | Voltage: %{customdata[0]:.2f} kV | "
+                "Current: %{customdata[1]:.1f} A | PF: %{customdata[2]:.3f}<br>"
+                "Temperature: %{customdata[3]:.1f} °C | Humidity: %{customdata[4]:.0f}%<extra></extra>"
+            )
+        else:
+            custom = forecast[["temperature_c", "humidity_pct"]].to_numpy()
+            hovertemplate = (
+                "Forecast Load: %{y:,.1f} kW | Temperature: %{customdata[0]:.1f} °C | "
+                "Humidity: %{customdata[1]:.0f}%<extra></extra>"
+            )
+        fig.add_trace(
+            go.Scatter(
+                x=forecast["timestamp"],
+                y=forecast["forecast_load_kw"],
+                mode="lines+markers",
+                name="Forecast load",
+                line=dict(color="#0B6E75", width=3),
+                customdata=custom,
+                hovertemplate=hovertemplate,
+            )
+        )
+        fig.update_layout(
+            title="Future Load Forecast",
+            xaxis_title="Timestamp",
+            yaxis_title="Forecast load (kW)",
+            hovermode="x unified",
+        )
         st.plotly_chart(fig, width="stretch")
         col1, col2 = st.columns(2)
         col1.download_button("Download forecast CSV", forecast.to_csv(index=False).encode(), "future_load_forecast.csv", "text/csv")
         pdf = build_forecast_report(metrics, summary, forecast)
         col2.download_button("Download forecast PDF report", pdf, "AI_Load_Forecasting_Report.pdf", "application/pdf")
-        st.dataframe(forecast, width="stretch", hide_index=True)
+        st.dataframe(
+            forecast,
+            width="stretch",
+            hide_index=True,
+            column_config={
+                "timestamp": st.column_config.DatetimeColumn("Date and time", format="DD MMM YYYY, HH:mm"),
+                "forecast_load_kw": st.column_config.NumberColumn("Forecast Load (kW)", format="%.2f"),
+                "voltage_kv": st.column_config.NumberColumn("Est. Voltage (kV)", format="%.2f"),
+                "current_a": st.column_config.NumberColumn("Derived Current (A)", format="%.1f"),
+                "power_factor": st.column_config.NumberColumn("Est. Power Factor", format="%.3f"),
+                "temperature_c": st.column_config.NumberColumn("Temperature (°C)", format="%.1f"),
+                "humidity_pct": st.column_config.NumberColumn("Humidity (%)", format="%.1f"),
+            },
+        )
 
 with tab_about:
     st.subheader("Methodology and safeguards")
@@ -279,7 +507,7 @@ with tab_about:
         - **Preprocessing:** forward-fill missing values, IQR outlier detection/replacement, and training-only MinMax normalization.
         - **Core model:** TimeSeriesSplit-tuned Random Forest Regressor; compared with Linear Regression, ARIMA, and a 24-hour seasonal-naive baseline.
         - **Validation:** the last 20% of records are held out chronologically; no random shuffling is used.
-        - **Leakage prevention:** voltage, current, and power factor are excluded because they directly calculate active power.
+        - **Leakage prevention:** voltage, current, and power factor are excluded from model training because they directly calculate active power; measured historical values are shown only as hover/inspection telemetry on the dashboard charts.
         - **Scope:** the substation dataset is used as a software-only microgrid-scale forecasting case study; the modular pipeline can be retrained on residential/campus smart-meter data.
         - **Limitations:** this is decision-support software, not an automatic grid controller. Forecast quality depends on data and future weather quality.
         """

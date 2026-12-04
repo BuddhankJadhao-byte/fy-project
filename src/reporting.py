@@ -79,13 +79,32 @@ def build_forecast_report(
             styles["BodyText"],
         ))
         display = forecast.head(48)
-        forecast_rows = [["Timestamp", "Forecast load (kW)", "Temperature (C)", "Humidity (%)"]]
-        for _, row in display.iterrows():
-            forecast_rows.append([
-                pd.Timestamp(row["timestamp"]).strftime("%Y-%m-%d %H:%M"),
-                f'{row["forecast_load_kw"]:.2f}', f'{row["temperature_c"]:.1f}', f'{row["humidity_pct"]:.1f}',
-            ])
-        forecast_table = Table(forecast_rows, colWidths=[48 * mm, 40 * mm, 38 * mm, 34 * mm], repeatRows=1)
+        has_electrical = {"voltage_kv", "current_a", "power_factor"}.issubset(display.columns)
+        if has_electrical:
+            forecast_rows = [["Timestamp", "Load (kW)", "Voltage (kV)", "Current (A)", "PF", "Temp (C)", "Hum (%)"]]
+            for _, row in display.iterrows():
+                forecast_rows.append([
+                    pd.Timestamp(row["timestamp"]).strftime("%Y-%m-%d %H:%M"),
+                    f'{row["forecast_load_kw"]:.2f}',
+                    f'{row["voltage_kv"]:.2f}',
+                    f'{row["current_a"]:.1f}',
+                    f'{row["power_factor"]:.3f}',
+                    f'{row["temperature_c"]:.1f}',
+                    f'{row["humidity_pct"]:.1f}',
+                ])
+            forecast_table = Table(
+                forecast_rows,
+                colWidths=[36 * mm, 25 * mm, 24 * mm, 24 * mm, 18 * mm, 21 * mm, 22 * mm],
+                repeatRows=1,
+            )
+        else:
+            forecast_rows = [["Timestamp", "Forecast load (kW)", "Temperature (C)", "Humidity (%)"]]
+            for _, row in display.iterrows():
+                forecast_rows.append([
+                    pd.Timestamp(row["timestamp"]).strftime("%Y-%m-%d %H:%M"),
+                    f'{row["forecast_load_kw"]:.2f}', f'{row["temperature_c"]:.1f}', f'{row["humidity_pct"]:.1f}',
+                ])
+            forecast_table = Table(forecast_rows, colWidths=[48 * mm, 40 * mm, 38 * mm, 34 * mm], repeatRows=1)
         forecast_table.setStyle(_table_style(font_size=7.5))
         story.append(forecast_table)
 
