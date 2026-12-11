@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib
 from pathlib import Path
 
 import pandas as pd
@@ -7,11 +8,19 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
+import src.forecasting as forecasting_module
 from src.config import load_config
 from src.data import attach_electrical_telemetry, dataset_summary, load_dataset
-from src.forecasting import attach_historical_reference, estimate_forecast_electrical_params, forecast_future
 from src.modeling import load_model_artifacts
 from src.reporting import build_forecast_report
+
+# Reload src.forecasting if Streamlit Cloud hot-reloads app.py in a running process after git pull.
+if not hasattr(forecasting_module, "attach_historical_reference"):
+    forecasting_module = importlib.reload(forecasting_module)
+
+attach_historical_reference = forecasting_module.attach_historical_reference
+estimate_forecast_electrical_params = forecasting_module.estimate_forecast_electrical_params
+forecast_future = forecasting_module.forecast_future
 
 st.set_page_config(page_title="AI Microgrid Load Forecasting", page_icon="⚡", layout="wide")
 
