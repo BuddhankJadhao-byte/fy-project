@@ -10,7 +10,7 @@ from sklearn.ensemble import RandomForestRegressor
 
 from src.data import attach_electrical_telemetry, forward_fill_missing, iqr_replace_outliers, validate_dataset
 from src.features import DEFAULT_FEATURES, build_features, temporal_split
-from src.forecasting import estimate_forecast_electrical_params, forecast_future
+from src.forecasting import attach_historical_reference, estimate_forecast_electrical_params, forecast_future
 from src.modeling import build_random_forest, regression_metrics
 from src.reporting import build_forecast_report
 
@@ -123,6 +123,18 @@ class PipelineTests(unittest.TestCase):
         self.assertTrue({"voltage_kv", "current_a", "power_factor"}.issubset(enriched.columns))
         expected_i = enriched["forecast_load_kw"] / (np.sqrt(3.0) * enriched["voltage_kv"] * enriched["power_factor"])
         np.testing.assert_allclose(enriched["current_a"], np.round(expected_i, 1), atol=0.1)
+
+    def test_attach_historical_reference(self) -> None:
+        data = sample_data(hours=24 * 60)
+        forecast = pd.DataFrame({
+            "timestamp": pd.to_datetime(["2024-01-05 10:00:00", "2024-02-29 12:00:00"]),
+            "forecast_load_kw": [1600.0, 1700.0],
+        })
+        enriched = attach_historical_reference(forecast, data)
+        jan5_expected = data.loc[data["timestamp"] == pd.Timestamp("2021-01-05 10:00:00"), "load_kw"].iloc[0]
+        feb28_expected = data.loc[data["timestamp"] == pd.Timestamp("2021-02-28 12:00:00"), "load_kw"].iloc[0]
+        self.assertAlmostEqual(enriched["historical_reference_kw"].iloc[0], jan5_expected)
+        self.assertAlmostEqual(enriched["historical_reference_kw"].iloc[1], feb28_expected)
 
 
 if __name__ == "__main__":

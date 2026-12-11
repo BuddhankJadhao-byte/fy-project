@@ -9,7 +9,7 @@ import streamlit as st
 
 from src.config import load_config
 from src.data import attach_electrical_telemetry, dataset_summary, load_dataset
-from src.forecasting import estimate_forecast_electrical_params, forecast_future
+from src.forecasting import attach_historical_reference, estimate_forecast_electrical_params, forecast_future
 from src.modeling import load_model_artifacts
 from src.reporting import build_forecast_report
 
@@ -57,39 +57,44 @@ def _telemetry_customdata(frame: pd.DataFrame):
     return frame[["voltage_kv", "current_a", "power_factor"]].to_numpy()
 
 
-def _build_actual_vs_predicted_figure(frame: pd.DataFrame, title: str) -> go.Figure:
+def _build_selected_comparison_figure(
+    frame: pd.DataFrame,
+    reference_col: str,
+    reference_label: str,
+    title: str,
+) -> go.Figure:
     fig = go.Figure()
     has_tel = _has_telemetry(frame)
-    actual_kwargs: dict[str, object] = {}
+    pred_kwargs: dict[str, object] = {}
     if has_tel:
-        actual_kwargs["customdata"] = _telemetry_customdata(frame)
-        actual_kwargs["hovertemplate"] = (
-            "%{y:,.2f} kW | Voltage: %{customdata[0]:.2f} kV | "
-            "Current: %{customdata[1]:.1f} A | PF: %{customdata[2]:.3f}<extra></extra>"
+        pred_kwargs["customdata"] = _telemetry_customdata(frame)
+        pred_kwargs["hovertemplate"] = (
+            "%{y:,.2f} kW | Est. Voltage: %{customdata[0]:.2f} kV | "
+            "Derived Current: %{customdata[1]:.1f} A | Est. PF: %{customdata[2]:.3f}<extra></extra>"
         )
     else:
-        actual_kwargs["hovertemplate"] = "%{y:,.2f} kW<extra></extra>"
+        pred_kwargs["hovertemplate"] = "%{y:,.2f} kW<extra></extra>"
     fig.add_trace(
         go.Scatter(
             x=frame["timestamp"],
-            y=frame["actual_kw"],
-            name="Actual load",
+            y=frame[reference_col],
+            name=reference_label,
             line=dict(color="#123B5D", width=2),
-            **actual_kwargs,
+            hovertemplate="%{y:,.2f} kW<extra></extra>",
         )
     )
     fig.add_trace(
         go.Scatter(
             x=frame["timestamp"],
-            y=frame["random_forest_kw"],
-            name="Random Forest prediction",
-            line=dict(color="#E67E22", width=1.8),
-            hovertemplate="%{y:,.2f} kW<extra></extra>",
+            y=frame["forecast_load_kw"],
+            name="Predicted load (Random Forest)",
+            line=dict(color="#E67E22", width=2),
+            **pred_kwargs,
         )
     )
     fig.update_layout(
         title=title,
-        xaxis_title="Timestamp",
+        xaxis_title="Timestamp (Selected Dates)",
         yaxis_title="Load (kW)",
         hovermode="x unified",
         legend=dict(orientation="h"),
@@ -331,41 +336,6 @@ with tab_data:
     )
     st.plotly_chart(chart, width="stretch")
 
-with tab_results:
-    st.subheader("Leakage-safe holdout performance")
-    formatted = metrics.copy()
-    for column in ["mae_kw", "rmse_kw", "mape_pct", "r2"]:
-        formatted[column] = formatted[column].map(lambda value: f"{value:.3f}")
-    st.dataframe(formatted, width="stretch", hide_index=True)
-
-    left, right = st.columns([1.45, 1])
-    with left:
-        recent = predictions_with_telemetry.tail(display_days * 24)
-        fig = _build_actual_vs_predicted_figure(recent, f"Actual vs Predicted - Last {display_days} Test Days")
-        st.plotly_chart(fig, width="stretch")
-    with right:
-        imp_fig = px.bar(importance.head(12).sort_values("importance"), x="importance", y="feature", orientation="h", title="Feature Importance")
-        imp_fig.update_traces(marker_color="#0B6E75")
-        st.plotly_chart(imp_fig, width="stretch")
-
-    st.subheader("Prediction against the Actual Load (25–31 December 2021)")
-    st.caption(
-        "Compares Random Forest predictions with actual load across the final seven days of 2021 in the holdout test period. "
-        "The predicted curve closely follows the daily rise, daytime plateau, and night-time low, with minor misses mainly at sharp transitions (such as the 5–6 PM drop). "
-        "Hover over the curve to inspect Voltage (kV), Current (A), and Power Factor."
-    )
-    last_seven_days = predictions_with_telemetry[
-        (predictions_with_telemetry["timestamp"] >= "2021-12-25")
-        & (predictions_with_telemetry["timestamp"] <= "2021-12-31 23:00:00")
-    ]
-    if not last_seven_days.empty:
-        fig_7d = _build_actual_vs_predicted_figure(
-            last_seven_days, "Actual Load and Random Forest Prediction — Last 7 Days of 2021 (25–31 Dec)"
-        )
-        st.plotly_chart(fig_7d, width="stretch")
-
-    st.download_button("Download test predictions", predictions.to_csv(index=False).encode(), "test_predictions.csv", "text/csv")
-
 with tab_forecast:
     st.subheader("Predict electrical load")
     st.caption("Choose a day or period. The app automatically uses the existing 2021 load and weather dataset with the trained Random Forest model.")
@@ -497,6 +467,84 @@ with tab_forecast:
                 "humidity_pct": st.column_config.NumberColumn("Humidity (%)", format="%.1f"),
             },
         )
+
+with tab_results:
+    st.subheader("Leakage-safe holdout performance")
+    formatted = metrics.copy()
+    for column in ["mae_kw", "rmse_kw", "mape_pct", "r2"]:
+        formatted[column] = formatted[column].map(lambda value: f"{value:.3f}")
+    st.dataframe(formatted, width="stretch", hide_index=True)
+
+    st.subheader("Selected-Date Load Comparison")
+    if "forecast" not in st.session_state or st.session_state["forecast"].empty:
+        st.info(
+            "Select a date or date range in the **Predict Load** tab and click **Predict load** "
+            "to view the comparison strictly for your selected dates."
+        )
+        if st.button("Compare default Tomorrow forecast", icon=":material/bolt:", key="results_default_compare"):
+            default_fc = forecast_future(data, model, horizon, start_timestamp=start_timestamp)
+            default_fc = estimate_forecast_electrical_params(default_fc, telemetry_data)
+            st.session_state["forecast"] = default_fc
+            st.rerun()
+
+    left, right = st.columns([1.45, 1])
+    with left:
+        if "forecast" in st.session_state and not st.session_state["forecast"].empty:
+            selected_fc = st.session_state["forecast"].copy()
+            comparison = attach_historical_reference(selected_fc, data)
+            reference_col = "historical_reference_kw"
+            reference_label = "Historical reference load (2021 same day/hour)"
+            uploaded_actuals = st.file_uploader(
+                "Optional: Upload actual load CSV for the selected dates (`timestamp`, `load_kw`)",
+                type=["csv"],
+                key="selected_actuals_csv",
+            )
+            if uploaded_actuals is not None:
+                try:
+                    actual_df = pd.read_csv(uploaded_actuals)
+                    if {"timestamp", "load_kw"}.issubset(actual_df.columns):
+                        actual_df["timestamp"] = pd.to_datetime(actual_df["timestamp"])
+                        merged = comparison.merge(
+                            actual_df[["timestamp", "load_kw"]].rename(columns={"load_kw": "uploaded_actual_kw"}),
+                            on="timestamp",
+                            how="left",
+                        )
+                        if not merged["uploaded_actual_kw"].isna().all():
+                            comparison = merged
+                            reference_col = "uploaded_actual_kw"
+                            reference_label = "Actual load (uploaded)"
+                        else:
+                            st.warning("Uploaded timestamps did not match the selected forecast dates; showing 2021 same-day/hour reference.")
+                    else:
+                        st.warning("Uploaded CSV must contain `timestamp` and `load_kw` columns.")
+                except Exception as exc:
+                    st.warning(f"Could not read uploaded actuals CSV: {exc}")
+
+            period_str = f"{comparison['timestamp'].min():%d %b %Y} to {comparison['timestamp'].max():%d %b %Y}"
+            fig = _build_selected_comparison_figure(
+                comparison,
+                reference_col,
+                reference_label,
+                f"Predicted Load vs {reference_label} ({period_str})",
+            )
+            st.plotly_chart(fig, width="stretch")
+            if reference_col == "historical_reference_kw":
+                st.caption(
+                    f"Showing only your selected forecast dates ({period_str}). "
+                    "Because measured actual data in the dataset covers 2021, the navy curve shows the 2021 measured load from the matching calendar day and hour."
+                )
+            else:
+                st.caption(f"Showing uploaded actual load vs predicted load strictly for your selected dates ({period_str}).")
+            st.download_button(
+                "Download selected-date comparison CSV",
+                comparison.to_csv(index=False).encode(),
+                "selected_date_comparison.csv",
+                "text/csv",
+            )
+    with right:
+        imp_fig = px.bar(importance.head(12).sort_values("importance"), x="importance", y="feature", orientation="h", title="Feature Importance")
+        imp_fig.update_traces(marker_color="#0B6E75")
+        st.plotly_chart(imp_fig, width="stretch")
 
 with tab_about:
     st.subheader("Methodology and safeguards")

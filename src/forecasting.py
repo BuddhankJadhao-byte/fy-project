@@ -146,3 +146,23 @@ def estimate_forecast_electrical_params(
     result["current_a"] = np.round(current_arr, 1)
     result["power_factor"] = pf_arr
     return result
+
+
+def attach_historical_reference(forecast: pd.DataFrame, history: pd.DataFrame) -> pd.DataFrame:
+    """Attach measured historical load from the matching calendar day and hour."""
+    result = forecast.copy()
+    if result.empty or not {"timestamp", "load_kw"}.issubset(history.columns):
+        return result
+
+    hist = history.dropna(subset=["timestamp", "load_kw"]).copy()
+    hist_ts = pd.to_datetime(hist["timestamp"])
+    hist["month"] = hist_ts.dt.month
+    hist["day"] = hist_ts.dt.day
+    hist["hour"] = hist_ts.dt.hour
+    lookup = hist.groupby(["month", "day", "hour"])["load_kw"].mean()
+
+    f_ts = pd.to_datetime(result["timestamp"])
+    days = np.where((f_ts.dt.month == 2) & (f_ts.dt.day == 29), 28, f_ts.dt.day)
+    keys = pd.MultiIndex.from_arrays([f_ts.dt.month, days, f_ts.dt.hour])
+    result["historical_reference_kw"] = lookup.reindex(keys).to_numpy(dtype=float)
+    return result
